@@ -96,6 +96,7 @@ COLLAR_R_OUT = COLLAR_R_IN + 3.0
 HORN_Y = 41.6  # 側板のツノ(カラー固定ほぞ)の中心 y
 EAR_R = 13.0
 EAR_GAP = 0.2  # 頭とパッドのすきま(片側)
+ARM_ROOT_HALF_W = 12.0  # イヤーパッドの腕の付け根(カラーの上面の扇形)の幅の半分。上のひざでは 8 mm に絞る
 
 
 def _leg_extents() -> tuple[float, float]:
@@ -648,6 +649,41 @@ def socket_frame_part() -> Manifold:
     return frame
 
 
+def _loft(outer0, inner0, z0: float, outer1, inner1, z1: float) -> Manifold:
+    """帯の形の断面 2 枚(z0 と z1)を、まっすぐな線でつないだ立体。
+
+    断面はそれぞれ、外側の辺の点列と内側の辺の点列(同じ点数、同じ向きに並べる)で与える。
+    """
+    count = len(outer0)
+    assert len(inner0) == len(outer1) == len(inner1) == count
+    points = np.array(
+        [(x, y, z) for row, z in ((outer0, z0), (inner0, z0), (outer1, z1), (inner1, z1)) for x, y in row], dtype=np.float64
+    )
+
+    def at(layer: int, row: int, i: int) -> int:
+        return (layer * 2 + row) * count + i
+
+    quads = []
+    for i in range(count - 1):
+        quads.append((at(0, 0, i), at(0, 0, i + 1), at(0, 1, i + 1), at(0, 1, i)))  # 下の面
+        quads.append((at(1, 0, i), at(1, 0, i + 1), at(1, 1, i + 1), at(1, 1, i)))  # 上の面
+        for row in (0, 1):  # 外側と内側の面
+            quads.append((at(0, row, i), at(0, row, i + 1), at(1, row, i + 1), at(1, row, i)))
+    for i in (0, count - 1):  # 両端の面
+        quads.append((at(0, 0, i), at(0, 1, i), at(1, 1, i), at(1, 0, i)))
+    # 面の向きは、立体の中心から見て外向きにそろえる
+    center = points.mean(axis=0)
+    triangles = []
+    for q in quads:
+        for tri in ((q[0], q[1], q[2]), (q[0], q[2], q[3])):
+            v = points[list(tri)]
+            outward = np.dot(np.cross(v[1] - v[0], v[2] - v[0]), v.mean(axis=0) - center) > 0
+            triangles.append(tri if outward else tri[::-1])
+    solid = Manifold(Mesh(points.astype(np.float32), np.array(triangles, dtype=np.uint32)))
+    assert solid.status().name == "NoError" and solid.volume() > 0, (solid.status(), solid.volume())
+    return solid
+
+
 @lru_cache(maxsize=None)
 def yoke_part() -> Manifold:
     """カラー(ターンテーブルの浮き上がり止め)とイヤーパッド(頭の回り止め)を一体にした部品。"""
@@ -673,31 +709,26 @@ def yoke_part() -> Manifold:
             slot = rect(cx - PLATE_T / 2 - 0.2, cx + PLATE_T / 2 + 0.2, sy * HORN_Y - TENON_W / 2 - 0.2, sy * HORN_Y + TENON_W / 2 + 0.2)
             yoke += ((lug ^ outside) - slot).extrude(COLLAR_LUG_T).translate((0, 0, COLLAR_Z0))
             yoke -= slot.extrude(COLLAR_LUG_T + 2).translate((0, 0, COLLAR_Z0 - 1))
-    # イヤーパッドのアーム(XZ 断面を Y 方向へ押し出す)
+    # イヤーパッドのアーム。
+    # 付け根は、カラーの上面の扇形(上面の幅いっぱい)。そこから、ひざの長方形(まっすぐな区間の断面)へロフトする。
+    # 以前は平らな板をカラーの上面に載せていて、上面の幅の一部にしか載らず、付け根で折れた(2026-11)
     inner_x = SC_HEAD_HALF_W + EAR_GAP
     arm_t = 3.4
-    top = PITCH_Z
-    rise_start = COLLAR_Z1 - 1.0
-    knee_z = rise_start + (COLLAR_R_IN + 0.3 - inner_x)
-    outer_knee_z = knee_z + arm_t * math.tan(math.radians(22.5))
-    arm_profile = polygon(
-        [
-            (COLLAR_R_IN + 0.3, COLLAR_Z0 + 2.0),
-            (COLLAR_R_OUT - 0.8, COLLAR_Z0 + 2.0),
-            (COLLAR_R_OUT - 0.8, COLLAR_Z1 - 1.0),
-            (COLLAR_R_OUT, COLLAR_Z1),
-            (COLLAR_R_OUT, outer_knee_z - (COLLAR_R_OUT - inner_x - arm_t)),
-            (inner_x + arm_t, outer_knee_z),
-            (inner_x + arm_t, top),
-            (inner_x, top),
-            (inner_x, knee_z),
-            (COLLAR_R_IN + 0.3, rise_start),
-        ]
-    )
     arm_half_w = 8.0
-    arm = arm_profile.extrude(2 * arm_half_w).translate((0, 0, -arm_half_w))
-    # (x, z, 押し出し) → ワールド (x, y=押し出し, z)
-    arm = arm.transform(np.array([[1, 0, 0, 0], [0, 0, 1, 0], [0, 1, 0, 0]], dtype=np.float64))
+    root_half_angle = math.asin(ARM_ROOT_HALF_W / COLLAR_R_OUT)
+    # 下面(頭の側)の傾きが、いちばんきつい所(幅の中央)で 45° になる高さに、ひざを置く
+    knee_z = COLLAR_Z1 + (lip_r - inner_x)
+    steps = 24
+    angles = np.linspace(-root_half_angle, root_half_angle, steps + 1)
+    widths = np.linspace(-arm_half_w, arm_half_w, steps + 1)
+    root_outer = [(COLLAR_R_OUT * math.cos(t), COLLAR_R_OUT * math.sin(t)) for t in angles]
+    root_inner = [(lip_r * math.cos(t), lip_r * math.sin(t)) for t in angles]
+    knee_outer = [(inner_x + arm_t, w) for w in widths]
+    knee_inner = [(inner_x, w) for w in widths]
+    arm = _loft(root_outer, root_inner, COLLAR_Z1, knee_outer, knee_inner, knee_z)
+    # 扇形をカラーの中へ 1 mm 沈めて、面どうしの突き合わせにしない
+    arm += CrossSection([root_outer + root_inner[::-1]]).extrude(1.0).translate((0, 0, COLLAR_Z1 - 1.0))
+    arm += box(inner_x, inner_x + arm_t, -arm_half_w, arm_half_w, knee_z, PITCH_Z)
     pad = cyl_x(EAR_R, inner_x, inner_x + arm_t, 0, PITCH_Z, 96)
     groove = cyl_x(EAR_R - 2.5, inner_x + arm_t - 0.6, inner_x + arm_t + 1, 0, PITCH_Z, 96) - cyl_x(
         EAR_R - 4.0, inner_x + arm_t - 1, inner_x + arm_t + 2, 0, PITCH_Z, 96
